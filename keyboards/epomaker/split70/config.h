@@ -11,6 +11,9 @@
 #define BAT_FULL_PIN                        A15
 #define BAT_FULL_STATE                      1
 
+#define MATRIX_ROWS                         10
+#define MATRIX_COLS                         9
+
 #define HS_RGB_INDICATOR_COUNT              99
 #define HS_RGB_BAT_COUNT                    1
 
@@ -54,6 +57,11 @@
 #define SERIAL_DRIVER                       SD3
 #define SD1_TX_PIN                          C10
 #define SD1_RX_PIN                          C11
+#define UART_DRIVER                         SD3
+#define UART_TX_PIN                         C10
+#define UART_RX_PIN                         C11
+#define UART_TX_PAL_MODE                    7
+#define UART_RX_PAL_MODE                    7
 
 /* Encoder */
 #define ENCODER_MAP_KEY_DELAY               1
@@ -80,7 +88,11 @@
 #define SERIAL_USART_DRIVER SD1
 #define SERIAL_USART_TX_PIN A9
 #define SERIAL_USART_RX_PIN A10
+#define SERIAL_USART_TX_PAL_MODE 7
+#define SERIAL_USART_RX_PAL_MODE 7
 #define SERIAL_USART_CONFIG {115200, 3, 0, 0, 0};
+#define SERIAL_USART_FULL_DUPLEX
+#define SPLIT_TRANSACTION_IDS_USER USER_SYNC_MMS
 #define SPLIT_HAND_PIN B9
 /* rgb_record */
 #define ENABLE_RGB_MATRIX_RGBR_PLAY
@@ -88,5 +100,5 @@
 #define EECONFIG_CONFINFO_USE_SIZE (4 + 16)
 #define EECONFIG_RGBREC_USE_SIZE   (RGBREC_CHANNEL_NUM * MATRIX_ROWS * MATRIX_COLS * 2)
 #define EECONFIG_USER_DATA_SIZE    (EECONFIG_RGBREC_USE_SIZE + EECONFIG_CONFINFO_USE_SIZE)
-#define RGBREC_EECONFIG_ADDR       (uint8_t *)(EECONFIG_USER_DATABLOCK)
-#define CONFINFO_EECONFIG_ADDR     (uint32_t *)((uint32_t)RGBREC_EECONFIG_ADDR + (uint32_t)EECONFIG_RGBREC_USE_SIZE)
+#define RGBREC_EECONFIG_OFFSET     0
+#define CONFINFO_EECONFIG_OFFSET   (RGBREC_EECONFIG_OFFSET + (uint32_t)EECONFIG_RGBREC_USE_SIZE)

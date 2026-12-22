@@ -1,14 +1,20 @@
-// Copyright 2024 Epomaker (@Epomaker)
+// Copyright 2025 EPOMAKER (@Epomaker)
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include QMK_KEYBOARD_H
-#include "wls/wls.h"
 #include "rgb_record/rgb_record.h"
-
+#include "quantum.h"
+#include "serial_usart.h"
 #ifdef WIRELESS_ENABLE
+#    include "wls/wls.h"
 #    include "wireless.h"
 #    include "usb_main.h"
 #    include "lowpower.h"
+#    include "module.h"
+
+// Add this forward declaration
+void usb_mode_test_report_task(void);
+extern bool im_test_rate_flag;
 #endif
 
 typedef union {
@@ -26,12 +32,12 @@ typedef union {
 confinfo_t confinfo;
 
 typedef struct {
-    bool active;
+    bool     active;
     uint32_t timer;
     uint32_t interval;
     uint32_t times;
-    uint8_t index;
-    RGB rgb;
+    uint8_t  index;
+    RGB      rgb;
     void (*blink_cb)(uint8_t);
 } hs_rgb_indicator_t;
 
@@ -45,6 +51,7 @@ enum layers {
 hs_rgb_indicator_t hs_rgb_indicators[HS_RGB_INDICATOR_COUNT];
 hs_rgb_indicator_t hs_rgb_bat[HS_RGB_BAT_COUNT];
 
+void user_sync_mms_slave_handler(uint8_t in_buflen, const void *in_data, uint8_t out_buflen, void *out_data);
 void rgb_blink_dir(void);
 void hs_reset_settings(void);
 void rgb_matrix_hs_indicator(void);
@@ -54,40 +61,53 @@ void rgb_matrix_hs_set_remain_time(uint8_t index, uint8_t remain_time);
 #define keymap_is_mac_system() ((get_highest_layer(default_layer_state) == _MBL) || (get_highest_layer(default_layer_state) == _MFL))
 #define keymap_is_base_layer() ((get_highest_layer(default_layer_state) == _BL) || (get_highest_layer(default_layer_state) == _FL))
 
-uint32_t post_init_timer     = 0x00;
-bool inqbat_flag             = false;
-bool mac_status              = false;
-bool charging_state          = false;
-bool bat_full_flag           = false;
-bool enable_bat_indicators   = true;
-uint32_t bat_indicator_cnt   = true;
-static uint32_t ee_clr_timer = 0;
-static uint32_t rec_time;
-bool test_white_light_flag = false;
-HSV start_hsv;
-bool no_record_fg;
-bool lower_sleep = false;
-static bool im_bat_req_charging_flag = false;
-uint8_t buff[]   = {14, 8, 2, 1, 1, 1, 1, 1, 1, 1, 0};
+uint32_t        post_init_timer       = 0x00;
+bool            inqbat_flag           = false;
+bool            mac_status            = false;
+bool            charging_state        = false;
+bool            bat_full_flag         = false;
+bool            enable_bat_indicators = true;
+uint32_t        bat_indicator_cnt     = 0;
+static uint32_t ee_clr_timer          = 0;
+bool            test_white_light_flag = false;
+HSV             start_hsv;
+bool            no_record_fg;
+bool            lower_sleep = false;
+uint8_t         pov;
+static bool     im_bat_req_charging_flag = false;
+uint8_t         buff[]                   = {14, 8, 2, 1, 1, 1, 1, 1, 1, 1, 0};
+
+void usart_init(void) {
+    // palSetLineMode(SERIAL_USART_TX_PIN, PAL_MODE_ALTERNATE(SERIAL_USART_TX_PAL_MODE) | PAL_OUTPUT_TYPE_OPENDRAIN);
+    palSetLineMode(SERIAL_USART_TX_PIN, PAL_MODE_ALTERNATE(SERIAL_USART_TX_PAL_MODE) | PAL_OUTPUT_TYPE_PUSHPULL | PAL_OUTPUT_SPEED_HIGHEST);
+    palSetLineMode(SERIAL_USART_RX_PIN, PAL_MODE_ALTERNATE(SERIAL_USART_RX_PAL_MODE) | PAL_OUTPUT_TYPE_PUSHPULL | PAL_OUTPUT_SPEED_HIGHEST);
+}
 
 void eeconfig_confinfo_update(uint32_t raw) {
-
     eeconfig_update_kb(raw);
 }
 
-uint32_t eeconfig_confinfo_read(void) {
+typedef struct _master_to_slave_t {
+    uint8_t cmd;
+    uint8_t body[4];
+} master_to_slave_t;
 
+typedef struct _slave_to_master_t {
+    uint8_t resp;
+    uint8_t body[4];
+} slave_to_master_t;
+
+uint32_t eeconfig_confinfo_read(void) {
     return eeconfig_read_kb();
 }
 
 void eeconfig_confinfo_default(void) {
-
     confinfo.flag             = true;
     confinfo.record_channel   = 0;
     confinfo.record_last_mode = 0xff;
     confinfo.last_btdevs      = 1;
     confinfo.dir_flag         = 0;
-    confinfo.ctrl_app_flag    = 0;
+
     // #ifdef WIRELESS_ENABLE
     //     confinfo.devs = DEVS_USB;
     // #endif
@@ -100,45 +120,75 @@ void eeconfig_confinfo_default(void) {
 #endif
 }
 
-void eeconfig_confinfo_init(void) {
+void master_sync_mms_slave(uint8_t last_mode, uint8_t now_mode, uint8_t reset) {
+    master_to_slave_t m2s = {0};
+    slave_to_master_t s2m = {0};
+    m2s.cmd               = 0x55;
+    m2s.body[0]           = last_mode;
+    m2s.body[1]           = now_mode;
+    m2s.body[2]           = reset;
+    if (transaction_rpc_exec(USER_SYNC_MMS, sizeof(m2s), &m2s, sizeof(s2m), &s2m)) {
+        if (s2m.resp == 0x00)
+            ;
+        dprintf("Slave Sleep OK1\n");
+    } else {
+        dprintf("Slave sync failed1!\n");
+    }
+}
 
+void eeconfig_confinfo_init(void) {
     confinfo.raw = eeconfig_confinfo_read();
     if (!confinfo.raw) {
         eeconfig_confinfo_default();
     }
 }
 
+// Master detection for this wireless split. The default QMK logic picks the
+// master by USB-host presence, which is fine when cabled but leaves BOTH halves
+// as slave in wireless/dongle mode (no USB host) -> nothing works wirelessly.
+// So: if a USB cable is inserted, this half is master; otherwise fall back to
+// the handedness pin so the left half drives the wireless module.
 bool is_keyboard_master(void) {
-    if (readPin(HS_BAT_CABLE_PIN)) return 1;
-    setPinInput(SPLIT_HAND_PIN);
-    return readPin(SPLIT_HAND_PIN);
+    if (gpio_read_pin(HS_BAT_CABLE_PIN)) return true;
+    gpio_set_pin_input(SPLIT_HAND_PIN);
+    return gpio_read_pin(SPLIT_HAND_PIN);
 }
 
 void keyboard_post_init_kb(void) {
-
 #ifdef CONSOLE_ENABLE
     debug_enable = true;
 #endif
 
     eeconfig_confinfo_init();
 
+    // Only master controls LED_POWER_EN_PIN/EN2_PIN directly
+    // Slave uses A5/A8 controlled via RPC commands
+    if (is_keyboard_master()) {
 #ifdef LED_POWER_EN_PIN
-    gpio_set_pin_output(LED_POWER_EN_PIN);
-    if (rgb_matrix_get_val() != 0) gpio_write_pin_high(LED_POWER_EN_PIN);
-
+        gpio_set_pin_output(LED_POWER_EN_PIN);
+        if (rgb_matrix_get_val() != 0) gpio_write_pin_high(LED_POWER_EN_PIN);
 #endif
 
 #ifdef LED_POWER_EN2_PIN
-    gpio_set_pin_output(LED_POWER_EN2_PIN);
-    if (rgb_matrix_get_val() != 0) gpio_write_pin_high(LED_POWER_EN2_PIN);
+        gpio_set_pin_output(LED_POWER_EN2_PIN);
+        if (rgb_matrix_get_val() != 0) gpio_write_pin_high(LED_POWER_EN2_PIN);
+#endif
+    } else {
+        // Slave: initialize A5/A8 directly (not via LED_POWER_EN defines)
+        gpio_set_pin_output(A5);
+        gpio_set_pin_output(A8);
+        if (rgb_matrix_get_val() != 0) {
+            gpio_write_pin_high(A5);
+            gpio_write_pin_high(A8);
+        }
+    }
+
+#ifdef HS_BT_DEF_PIN
+    gpio_set_pin_input_high(HS_BT_DEF_PIN);
 #endif
 
-#ifdef MM_BT_DEF_PIN
-    setPinInputHigh(MM_BT_DEF_PIN);
-#endif
-
-#ifdef MM_2G4_DEF_PIN
-    setPinInputHigh(MM_2G4_DEF_PIN);
+#ifdef HS_2G4_DEF_PIN
+    gpio_set_pin_input_high(HS_2G4_DEF_PIN);
 #endif
 
 #ifdef USB_POWER_EN_PIN
@@ -147,15 +197,12 @@ void keyboard_post_init_kb(void) {
 #endif
 
 #ifdef HS_BAT_CABLE_PIN
-    setPinInput(HS_BAT_CABLE_PIN);
+    gpio_set_pin_input(HS_BAT_CABLE_PIN);
 #endif
 
 #ifdef BAT_FULL_PIN
-    setPinInputHigh(BAT_FULL_PIN);
+    gpio_set_pin_input_high(BAT_FULL_PIN);
 #endif
-
-    setPinInputHigh(SYSTEM_WIN_PIN);
-    setPinInputHigh(SYSTEM_MAC_PIN);
 
 #ifdef WIRELESS_ENABLE
     wireless_init();
@@ -170,67 +217,158 @@ void keyboard_post_init_kb(void) {
     rgbrec_init(confinfo.record_channel);
 
     start_hsv = rgb_matrix_get_hsv();
+
+#ifdef WIRELESS_ENABLE
+    pov = *md_getp_bat();
+#endif
+    // usart_init();
+    transaction_register_rpc(USER_SYNC_MMS, user_sync_mms_slave_handler);
 }
 
 #ifdef WIRELESS_ENABLE
 
 void usb_power_connect(void) {
-
 #    ifdef USB_POWER_EN_PIN
     gpio_write_pin_low(USB_POWER_EN_PIN);
 #    endif
 }
 
 void usb_power_disconnect(void) {
-
 #    ifdef USB_POWER_EN_PIN
     gpio_write_pin_high(USB_POWER_EN_PIN);
 #    endif
 }
 
 void suspend_power_down_kb(void) {
-
+    // Only master controls LED_POWER_EN pins - slave uses A5/A8 via RPC
+    if (is_keyboard_master()) {
 #    ifdef LED_POWER_EN_PIN
-    gpio_write_pin_low(LED_POWER_EN_PIN);
+        gpio_write_pin_low(LED_POWER_EN_PIN);
 #    endif
 
 #    ifdef LED_POWER_EN2_PIN
-    gpio_write_pin_low(LED_POWER_EN2_PIN);
+        gpio_write_pin_low(LED_POWER_EN2_PIN);
 #    endif
+    }
 
     suspend_power_down_user();
 }
 
 void suspend_wakeup_init_kb(void) {
+    // Give split UART time to stabilize before powering LEDs
+    // This prevents flickering on the slave/right half
+    // wait_ms(50);
 
+    // Clear keyboard state to prevent stuck modifiers
+    // This ensures clean state after wake, especially important
+    // when waking with modifier keys from the slave half
+    // clear_keyboard();
+
+    // Only master controls LED_POWER_EN pins - slave uses A5/A8 via RPC
+    if (is_keyboard_master()) {
 #    ifdef LED_POWER_EN_PIN
-    if (rgb_matrix_get_val() != 0) gpio_write_pin_high(LED_POWER_EN_PIN);
+        if (rgb_matrix_get_val() != 0) gpio_write_pin_high(LED_POWER_EN_PIN);
 #    endif
 
 #    ifdef LED_POWER_EN2_PIN
-    if (rgb_matrix_get_val() != 0) gpio_write_pin_high(LED_POWER_EN2_PIN);
+        if (rgb_matrix_get_val() != 0) gpio_write_pin_high(LED_POWER_EN2_PIN);
 #    endif
-
+    }
 
     wireless_devs_change(wireless_get_current_devs(), wireless_get_current_devs(), false);
     suspend_wakeup_init_user();
     hs_rgb_blink_set_timer(timer_read32());
 }
 
+void suspend_wakeup_init_user(void) {
+    usart_init();
+    master_to_slave_t m2s = {0};
+    slave_to_master_t s2m = {0};
+    m2s.cmd               = 0xCC;
+    if (transaction_rpc_exec(USER_SYNC_MMS, sizeof(m2s), &m2s, sizeof(s2m), &s2m)) {
+        if (s2m.resp == 0x00) {}
+        dprintf("Slave Sleep OK\n");
+    } else {
+        dprint("Slave sync failed!\n");
+    }
+}
+
+void suspend_power_down_user(void) {
+
+    master_to_slave_t m2s = {0};
+    slave_to_master_t s2m = {0};
+    m2s.cmd               = 0xBB;
+    if (transaction_rpc_exec(USER_SYNC_MMS, sizeof(m2s), &m2s, sizeof(s2m), &s2m)) {
+        if (s2m.resp == 0x00) {}
+        dprintf("Slave Sleep OK\n");
+    } else {
+        dprint("Slave sync failed!\n");
+    }
+
+}
+
 bool lpwr_is_allow_timeout_hook(void) {
 
+    // In wired/USB mode neither half may enter low-power sleep. The check must
+    // NOT be gated on is_keyboard_master(): the slave (right half) is not the
+    // USB host, so a master-only guard lets it time out on its own after
+    // ~5 min of no local keypress. On such an uncoordinated sleep it arms only
+    // the cable-insert wake source, so key presses can't wake it and the half
+    // appears frozen until unplugged/replugged. Gating on devs alone keeps the
+    // slave awake whenever the keyboard is running over the cable.
     if (wireless_get_current_devs() == DEVS_USB) {
+        return false;
+    }
+
+    // Wireless: only the master runs the idle-timeout. QMK's split activity sync
+    // is slave->master, so the master's inactivity timer reflects the WHOLE
+    // keyboard, but the slave's local timer never sees master keypresses. If the
+    // slave were allowed to time out on its own it would sleep while you type on
+    // the left half, leaving the right half unresponsive until a right-side key
+    // (matrix wake) or a replug. So the slave sleeps only when the master
+    // coordinates it via the 0xAA RPC, which sets manual_timeout on the slave.
+    if (!is_keyboard_master() && !lpwr_get_timeout_manual()) {
         return false;
     }
 
     return true;
 }
 
-void wireless_post_task(void) {
+bool lpwr_is_allow_presleep_hook(void) {
+    extern bool charging_state;
 
+    if (is_keyboard_master()) {
+        master_to_slave_t m2s = {0};
+        slave_to_master_t s2m = {0};
+        m2s.cmd               = 0xAA;
+        m2s.body[0] = lower_sleep;
+        if (transaction_rpc_exec(USER_SYNC_MMS, sizeof(m2s), &m2s, sizeof(s2m), &s2m)) {
+            if (s2m.resp == 0x00) {}
+            dprintf("Slave Sleep OK\n");
+        } else {
+            dprint("Slave sync failed!\n");
+        }
+
+        if (confinfo.devs != DEVS_USB) {
+            palSetLineMode(SERIAL_USART_RX_PIN, PAL_OUTPUT_TYPE_OPENDRAIN);
+            palSetLineMode(SERIAL_USART_TX_PIN, PAL_OUTPUT_TYPE_OPENDRAIN);
+        }
+    }
+
+    if ((wireless_get_current_devs() == DEVS_USB) && (!charging_state)) {
+
+        if (USB_DRIVER.state != USB_STOP) {
+            usb_power_disconnect();
+            usbDisconnectBus(&USBD1);
+            usbStop(&USBD1);
+        }
+    }
+    return true;
+}
+
+void wireless_post_task(void) {
     // auto switching devs
     if (post_init_timer && timer_elapsed32(post_init_timer) >= 100) {
-
         md_send_devctrl(MD_SND_CMD_DEVCTRL_FW_VERSION);   // get the module fw version.
         md_send_devctrl(MD_SND_CMD_DEVCTRL_SLEEP_BT_EN);  // timeout 30min to sleep in bt mode, enable
         md_send_devctrl(MD_SND_CMD_DEVCTRL_SLEEP_2G4_EN); // timeout 30min to sleep in 2.4g mode, enable
@@ -276,7 +414,6 @@ uint32_t wls_process_long_press(uint32_t trigger_time, void *cb_arg) {
             }
         } break;
         case EE_CLR: {
-
         } break;
         default:
             break;
@@ -286,7 +423,7 @@ uint32_t wls_process_long_press(uint32_t trigger_time, void *cb_arg) {
 }
 
 bool process_record_wls(uint16_t keycode, keyrecord_t *record) {
-    static uint16_t keycode_shadow                     = 0x00;
+    static uint16_t       keycode_shadow               = 0x00;
     static deferred_token wls_process_long_press_token = INVALID_DEFERRED_TOKEN;
 
     keycode_shadow = keycode;
@@ -343,15 +480,15 @@ bool process_record_wls(uint16_t keycode, keyrecord_t *record) {
                 hs_rgb_blink_set_timer(timer_read32());
             }
         } break;
-
         case KC_USB: {
             uint8_t mode = confinfo.devs;
             hs_modeio_detection(true, &mode, confinfo.last_btdevs);
-            if ((mode == hs_2g4) || (mode == hs_wireless) || (mode == hs_none)) {
+            if ((mode == hs_usb) || (mode == hs_wireless) || (mode == hs_none)) {
                 WLS_KEYCODE_EXEC(DEVS_USB);
                 hs_rgb_blink_set_timer(timer_read32());
             }
         } break;
+
         default:
             return true;
     }
@@ -360,16 +497,23 @@ bool process_record_wls(uint16_t keycode, keyrecord_t *record) {
 }
 #endif
 
-bool process_record_user(uint16_t keycode, keyrecord_t *record) {
+bool process_record_user_split65(uint16_t keycode, keyrecord_t *record) {
+
+    // Call the user's keymap function first
+    if (!process_record_user(keycode, record)) {
+        return false;
+    }
 
     if (test_white_light_flag && record->event.pressed) {
         test_white_light_flag = false;
         rgb_matrix_set_color_all(0x00, 0x00, 0x00);
     }
 
+#ifdef WIRELESS_ENABLE
     if (*md_getp_state() == MD_STATE_CONNECTED) {
         hs_rgb_blink_set_timer(timer_read32());
     }
+#endif
 
     switch (keycode) {
         case MO(_FL):
@@ -383,11 +527,8 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
             }
             break;
         }
-        case RP_END:
-        case RP_P0:
-        case RP_P1:
-        case RP_P2:
-        case RGB_MOD:
+
+        case RM_NEXT:
             break;
         default: {
             if (rgbrec_is_started()) {
@@ -400,17 +541,12 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
         } break;
     }
 
-    if (rgbrec_is_started() && (!(keycode == RP_P0 || keycode == RP_P1 || keycode == RP_P2 || keycode == RP_END || keycode == RGB_MOD || keycode == MO(_FL) || keycode == MO(_MFL)))) {
-
-        return false;
-    }
-
     return true;
 }
 
 void im_rgblight_increase(void) {
-    HSV rgb;
-    uint8_t moude;
+    HSV            rgb;
+    uint8_t        moude;
     static uint8_t mode = 0;
 
     moude = rgblight_get_mode();
@@ -485,10 +621,10 @@ void im_rgblight_increase(void) {
 }
 
 uint32_t hs_ct_time;
-RGB rgb_test_open;
-bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
+RGB      rgb_test_open;
+bool     process_record_kb(uint16_t keycode, keyrecord_t *record) {
 
-    if (process_record_user(keycode, record) != true) {
+    if (process_record_user_split65(keycode, record) != true) {
         return false;
     }
 
@@ -498,183 +634,174 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
     }
 #endif
     switch (keycode) {
-        case KC_F1:{
-        if(confinfo.filp){
-            if (keymap_is_mac_system()) {
-                if (record->event.pressed) {
-                    register_code16(KC_MSEL);
-                } else {
-                    unregister_code16(KC_MSEL);
+        case KC_F1: {
+            if (confinfo.filp) {
+                if (keymap_is_mac_system()) {
+                    if (record->event.pressed) {
+                        register_code16(KC_MSEL);
+                    } else {
+                        unregister_code16(KC_MSEL);
+                    }
+                    return false;
                 }
-                return false;
             }
-        }
-        return true;
-    }break;
-    case KC_F2:{
-        if(confinfo.filp){
-            if (keymap_is_mac_system()) {
-                if (record->event.pressed) {
-                    register_code16(KC_VOLD);
-                } else {
-                    unregister_code16(KC_VOLD);
+            return true;
+        } break;
+        case KC_F2: {
+            if (confinfo.filp) {
+                if (keymap_is_mac_system()) {
+                    if (record->event.pressed) {
+                        register_code16(KC_VOLD);
+                    } else {
+                        unregister_code16(KC_VOLD);
+                    }
+                    return false;
                 }
-                return false;
             }
-        }
-        return true;
-    }break;
-    case KC_F3:{
-        if(confinfo.filp){
-            if (keymap_is_mac_system()) {
-                
-                if (record->event.pressed) {
-                    register_code16(KC_VOLU);
-                } else {
-                    unregister_code16(KC_VOLU);
+            return true;
+        } break;
+        case KC_F3: {
+            if (confinfo.filp) {
+                if (keymap_is_mac_system()) {
+                    if (record->event.pressed) {
+                        register_code16(KC_VOLU);
+                    } else {
+                        unregister_code16(KC_VOLU);
+                    }
+                    return false;
                 }
-                return false;
             }
-        }
-        return true;
-    }break;
-    case KC_F4:{
-        if(confinfo.filp){
-            if (keymap_is_mac_system()) {
-                if (record->event.pressed) {
-                    register_code16(KC_MUTE);
-                } else {
-                    unregister_code16(KC_MUTE);
+            return true;
+        } break;
+        case KC_F4: {
+            if (confinfo.filp) {
+                if (keymap_is_mac_system()) {
+                    if (record->event.pressed) {
+                        register_code16(KC_MUTE);
+                    } else {
+                        unregister_code16(KC_MUTE);
+                    }
+                    return false;
                 }
-                return false;
             }
-        }
-        return true;
-    }break;
-    case KC_F5:{
-        if(confinfo.filp){
-            if (keymap_is_mac_system()) {
-                if (record->event.pressed) {
-                    register_code16(KC_MSTP);
-                } else {
-                    unregister_code16(KC_MSTP);
+            return true;
+        } break;
+        case KC_F5: {
+            if (confinfo.filp) {
+                if (keymap_is_mac_system()) {
+                    if (record->event.pressed) {
+                        register_code16(KC_MSTP);
+                    } else {
+                        unregister_code16(KC_MSTP);
+                    }
+                    return false;
                 }
-                return false;
             }
-        }
-        return true;
-    }break;
-    case KC_F6:{
-        if(confinfo.filp){
-            if (keymap_is_mac_system()) {
-                if (record->event.pressed) {
-                    register_code16(KC_MPRV);
-                } else {
-                    unregister_code16(KC_MPRV);
+            return true;
+        } break;
+        case KC_F6: {
+            if (confinfo.filp) {
+                if (keymap_is_mac_system()) {
+                    if (record->event.pressed) {
+                        register_code16(KC_MPRV);
+                    } else {
+                        unregister_code16(KC_MPRV);
+                    }
+                    return false;
                 }
-                return false;
             }
-        }
-        return true;
-    }break;
-    case KC_F7:{
-        if(confinfo.filp){
-            if (keymap_is_mac_system()) {
-                if (record->event.pressed) {
-                    register_code16(KC_MPLY);
-                } else {
-                    unregister_code16(KC_MPLY);
+            return true;
+        } break;
+        case KC_F7: {
+            if (confinfo.filp) {
+                if (keymap_is_mac_system()) {
+                    if (record->event.pressed) {
+                        register_code16(KC_MPLY);
+                    } else {
+                        unregister_code16(KC_MPLY);
+                    }
+                    return false;
                 }
-                return false;
             }
-        }
-        return true;
-    } break;
-    case KC_F8:{
-       if(confinfo.filp){
-            if (keymap_is_mac_system()) {
-        
-                if (record->event.pressed) {
-                    register_code16(KC_MNXT);
-                } else {
-                    unregister_code16(KC_MNXT);
+            return true;
+        } break;
+        case KC_F8: {
+            if (confinfo.filp) {
+                if (keymap_is_mac_system()) {
+                    if (record->event.pressed) {
+                        register_code16(KC_MNXT);
+                    } else {
+                        unregister_code16(KC_MNXT);
+                    }
+                    return false;
                 }
-                return false;
             }
-        }
-        return true;
-    } break;
-    case KC_F9:{
-        if(confinfo.filp){
-            if (keymap_is_mac_system()) {
-            
-                if (record->event.pressed) {
-                    register_code16(KC_MAIL);
-                } else {
-                    unregister_code16(KC_MAIL);
+            return true;
+        } break;
+        case KC_F9: {
+            if (confinfo.filp) {
+                if (keymap_is_mac_system()) {
+                    if (record->event.pressed) {
+                        register_code16(KC_MAIL);
+                    } else {
+                        unregister_code16(KC_MAIL);
+                    }
+                    return false;
                 }
-                return false;
             }
-        }
-        return true;
-    }break;
-    case KC_F10:{
-        if(confinfo.filp){
-            if (keymap_is_mac_system()) {
-               
-                if (record->event.pressed) {
-                    register_code16(KC_WHOM);
-                } else {
-                    unregister_code16(KC_WHOM);
+            return true;
+        } break;
+        case KC_F10: {
+            if (confinfo.filp) {
+                if (keymap_is_mac_system()) {
+                    if (record->event.pressed) {
+                        register_code16(KC_WHOM);
+                    } else {
+                        unregister_code16(KC_WHOM);
+                    }
+                    return false;
                 }
-                return false;
             }
-        }
-        return true;
-    }break;
-    case KC_F11:{
-        if(confinfo.filp){
-            if (keymap_is_mac_system()) {
-                
-                if (record->event.pressed) {
-                    register_code16(KC_CALC);
-                } else {
-                    unregister_code16(KC_CALC);
+            return true;
+        } break;
+        case KC_F11: {
+            if (confinfo.filp) {
+                if (keymap_is_mac_system()) {
+                    if (record->event.pressed) {
+                        register_code16(KC_CALC);
+                    } else {
+                        unregister_code16(KC_CALC);
+                    }
+                    return false;
                 }
-                return false;
             }
-        }
-        return true;
-    }break;
-    case KC_F12:{
-        if(confinfo.filp){
-            if (keymap_is_mac_system()) {
-            
-                if (record->event.pressed) {
-                    register_code16(KC_WSCH);
-                } else {
-                    unregister_code16(KC_WSCH);
+            return true;
+        } break;
+        case KC_F12: {
+            if (confinfo.filp) {
+                if (keymap_is_mac_system()) {
+                    if (record->event.pressed) {
+                        register_code16(KC_WSCH);
+                    } else {
+                        unregister_code16(KC_WSCH);
+                    }
+                    return false;
                 }
-                return false;
             }
-        }
-        return true;
-    }break;
+            return true;
+        } break;
         case KC_1: {
-            if (confinfo.filp){
-                if (!keymap_is_mac_system()){
+            if (confinfo.filp) {
+                if (!keymap_is_mac_system()) {
                     if (record->event.pressed) {
                         register_code(KC_F1);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_F1);
                     }
-                }
-                else{
+                } else {
                     if (record->event.pressed) {
                         register_code(KC_BRID);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_BRID);
                     }
                 }
@@ -682,21 +809,18 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
             }
             return true;
         } break;
-    case KC_2: {
-            if (confinfo.filp){
-                if (!keymap_is_mac_system()){
+        case KC_2: {
+            if (confinfo.filp) {
+                if (!keymap_is_mac_system()) {
                     if (record->event.pressed) {
                         register_code(KC_F2);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_F2);
                     }
-                }
-                else{
+                } else {
                     if (record->event.pressed) {
                         register_code(KC_BRIU);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_BRIU);
                     }
                 }
@@ -704,22 +828,19 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
             }
             return true;
         } break;
-    case KC_3: {
-            if (confinfo.filp){
-                if (!keymap_is_mac_system()){
+        case KC_3: {
+            if (confinfo.filp) {
+                if (!keymap_is_mac_system()) {
                     if (record->event.pressed) {
                         register_code(KC_F3);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_F3);
                     }
-                }
-                else{
+                } else {
                     if (record->event.pressed) {
                         register_code(KC_LGUI);
                         register_code(KC_TAB);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_LGUI);
                         unregister_code(KC_TAB);
                     }
@@ -728,23 +849,20 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
             }
             return true;
         } break;
-    case KC_4: {
-           if (confinfo.filp){
-                if (!keymap_is_mac_system()){
+        case KC_4: {
+            if (confinfo.filp) {
+                if (!keymap_is_mac_system()) {
                     if (record->event.pressed) {
                         register_code(KC_F4);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_F4);
                     }
-                }
-                else{
+                } else {
                     if (record->event.pressed) {
                         register_code(KC_LGUI);
                         register_code(KC_E);
-                    }
-                    else{
-                         unregister_code(KC_LGUI);
+                    } else {
+                        unregister_code(KC_LGUI);
                         unregister_code(KC_E);
                     }
                 }
@@ -752,37 +870,32 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
             }
             return true;
         } break;
-    case KC_5: {
-           if (confinfo.filp){
-                if (!keymap_is_mac_system()){
+        case KC_5: {
+            if (confinfo.filp) {
+                if (!keymap_is_mac_system()) {
                     if (record->event.pressed) {
                         register_code(KC_F5);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_F5);
                     }
-                }
-                else{
+                } else {
                     if (record->event.pressed) {
                         rgb_matrix_decrease_val();
                     }
-                    
                 }
                 return false;
             }
             return true;
         } break;
-    case KC_6: {
-            if (confinfo.filp){
-                if (!keymap_is_mac_system()){
+        case KC_6: {
+            if (confinfo.filp) {
+                if (!keymap_is_mac_system()) {
                     if (record->event.pressed) {
                         register_code(KC_F6);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_F6);
                     }
-                }
-                else{
+                } else {
                     if (record->event.pressed) {
                         rgb_matrix_increase_val();
                     }
@@ -791,21 +904,18 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
             }
             return true;
         } break;
-    case KC_7: {
-            if (confinfo.filp){
-                if (!keymap_is_mac_system()){
+        case KC_7: {
+            if (confinfo.filp) {
+                if (!keymap_is_mac_system()) {
                     if (record->event.pressed) {
                         register_code(KC_F7);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_F7);
                     }
-                }
-                else{
+                } else {
                     if (record->event.pressed) {
                         register_code(KC_MPRV);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_MPRV);
                     }
                 }
@@ -813,21 +923,18 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
             }
             return true;
         } break;
-    case KC_8: {
-            if (confinfo.filp){
-                if (!keymap_is_mac_system()){
+        case KC_8: {
+            if (confinfo.filp) {
+                if (!keymap_is_mac_system()) {
                     if (record->event.pressed) {
                         register_code(KC_F8);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_F8);
                     }
-                }
-                else{
+                } else {
                     if (record->event.pressed) {
                         register_code(KC_MPLY);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_MPLY);
                     }
                 }
@@ -835,21 +942,18 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
             }
             return true;
         } break;
-    case KC_9: {
-            if (confinfo.filp){
-                if (!keymap_is_mac_system()){
+        case KC_9: {
+            if (confinfo.filp) {
+                if (!keymap_is_mac_system()) {
                     if (record->event.pressed) {
                         register_code(KC_F9);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_F9);
                     }
-                }
-                else{
+                } else {
                     if (record->event.pressed) {
                         register_code(KC_MNXT);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_MNXT);
                     }
                 }
@@ -857,21 +961,18 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
             }
             return true;
         } break;
-    case KC_0: {
-           if (confinfo.filp){
-                if (!keymap_is_mac_system()){
+        case KC_0: {
+            if (confinfo.filp) {
+                if (!keymap_is_mac_system()) {
                     if (record->event.pressed) {
                         register_code(KC_F10);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_F10);
                     }
-                }
-                else{
+                } else {
                     if (record->event.pressed) {
                         register_code(KC_MUTE);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_MUTE);
                     }
                 }
@@ -879,21 +980,18 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
             }
             return true;
         } break;
-    case KC_MINS: {
-            if (confinfo.filp){
-                if (!keymap_is_mac_system()){
+        case KC_MINS: {
+            if (confinfo.filp) {
+                if (!keymap_is_mac_system()) {
                     if (record->event.pressed) {
                         register_code(KC_F11);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_F11);
                     }
-                }
-                else{
+                } else {
                     if (record->event.pressed) {
                         register_code(KC_VOLD);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_VOLD);
                     }
                 }
@@ -901,21 +999,18 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
             }
             return true;
         } break;
-    case KC_EQL: {
-            if (confinfo.filp){
-                if (!keymap_is_mac_system()){
+        case KC_EQL: {
+            if (confinfo.filp) {
+                if (!keymap_is_mac_system()) {
                     if (record->event.pressed) {
                         register_code(KC_F12);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_F12);
                     }
-                }
-                else{
+                } else {
                     if (record->event.pressed) {
                         register_code(KC_VOLU);
-                    }
-                    else{
+                    } else {
                         unregister_code(KC_VOLU);
                     }
                 }
@@ -930,15 +1025,13 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
             }
             return false;
         } break;
-        case IM_BATQ:{
-         if (record->event.pressed) {
-           
-            im_bat_req_charging_flag =  true;
-        }
-        else{
-            im_bat_req_charging_flag =  false;
-           
-        }
+        case KC_BATQ: {
+            if (record->event.pressed) {
+                im_bat_req_charging_flag = true;
+            } else {
+                im_bat_req_charging_flag = false;
+            }
+        } break;
         case QK_BOOT: {
             if (record->event.pressed) {
                 dprintf("into boot!!!\r\n");
@@ -949,7 +1042,6 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
 
         case NK_TOGG: {
             if (rgbrec_is_started()) {
-
                 return false;
             }
             if (record->event.pressed) {
@@ -958,7 +1050,6 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
         } break;
         case RL_MOD: {
             if (rgbrec_is_started()) {
-
                 return false;
             }
             if (record->event.pressed) {
@@ -976,65 +1067,49 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
 
             return false;
         } break;
-        case RGB_SPI: {
+        case RM_SPDU: {
             if (record->event.pressed) {
-                if (rgb_matrix_get_speed() >= (RGB_MATRIX_SPD_STEP * 5)) {
+                if (rgb_matrix_get_speed() >= 215) {
                     rgb_blink_dir();
                 }
             }
         } break;
-        case RGB_SPD: {
+        case RM_SPDD: {
             if (record->event.pressed) {
-                if (rgb_matrix_get_speed() <= RGB_MATRIX_SPD_STEP * 2) {
-                    if (rgb_matrix_get_speed() != RGB_MATRIX_SPD_STEP)
-                        rgb_blink_dir();
-                    rgb_matrix_set_speed(RGB_MATRIX_SPD_STEP);
-
-                    return false;
+                if (rgb_matrix_get_speed() <= 95) {
+                    rgb_blink_dir();
                 }
-                rgb_blink_dir();
             }
         } break;
-        case RGB_VAI: {
+        case RM_VALU: {
             if (record->event.pressed) {
                 rgb_matrix_enable();
-                gpio_write_pin_high(LED_POWER_EN_PIN);
-                gpio_write_pin_high(LED_POWER_EN2_PIN);
-                if (rgb_matrix_get_val() != RGB_MATRIX_MAXIMUM_BRIGHTNESS) rgb_blink_dir();
+                if (is_keyboard_master()) {
+                    gpio_write_pin_high(LED_POWER_EN_PIN);
+                    gpio_write_pin_high(LED_POWER_EN2_PIN);
+                }
+                if (rgb_matrix_get_speed() >= 120) {
+                    rgb_blink_dir();
+                }
             }
         } break;
-        case RGB_VAD: {
+        case RM_VALD: {
             if (record->event.pressed) {
                 if (rgb_matrix_get_val() <= RGB_MATRIX_VAL_STEP) {
-                    gpio_write_pin_low(LED_POWER_EN_PIN);
-                    gpio_write_pin_low(LED_POWER_EN2_PIN);
+                    if (is_keyboard_master()) {
+                        gpio_write_pin_low(LED_POWER_EN_PIN);
+                        gpio_write_pin_low(LED_POWER_EN2_PIN);
+                    }
                     for (uint8_t i = 0; i < RGB_MATRIX_LED_COUNT; i++) {
                         rgb_matrix_set_color(i, 0, 0, 0);
                     }
                 }
-                if (rgb_matrix_get_val() != 0) rgb_blink_dir();
-            }
-        } break;
-        case RGB_SAI: {
-            if (record->event.pressed) {
-                uint8_t index;
-                index = record_color_hsv(true);
-                if ((index != 0xFF)) {
+                if (rgb_matrix_get_speed() <= 30) {
                     rgb_blink_dir();
                 }
-                return false;
             }
         } break;
-        case RGB_SAD: {
-            if (record->event.pressed) {
-                uint8_t index;
-                index = record_color_hsv(false);
-                if (index != 0xFF) {
-                    rgb_blink_dir();
-                }
-                return false;
-            }
-        } break;
+
         case TO(_BL): {
             if (record->event.pressed) {
                 rgb_matrix_hs_set_remain_time(HS_RGB_BLINK_INDEX_MAC, 0);
@@ -1059,36 +1134,16 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
 
             return false;
         } break;
-    
-        case RGB_MOD: {
+
+        case RM_NEXT: {
             if (record->event.pressed) {
-                rgb_blink_dir();
-                if (rgb_matrix_get_mode() == RGB_MATRIX_CUSTOM_RGBR_PLAY) {
-                    if (rgbrec_is_started()) {
-                        rgbrec_read_current_channel(confinfo.record_channel);
-                        rgbrec_end(confinfo.record_channel);
-                        no_record_fg = false;
-                    }
-                    if (confinfo.record_last_mode != 0xFF)
-                        rgb_matrix_mode(confinfo.record_last_mode);
-                    else
-                        rgb_matrix_mode(RGB_MATRIX_DEFAULT_MODE);
-                    eeconfig_confinfo_update(confinfo.raw);
-                    dprintf("confinfo.record_last_mode = %d\r\n", confinfo.record_last_mode);
-                    start_hsv = rgb_matrix_get_hsv();
+                uint8_t mode = rgb_matrix_get_mode();
+                if (mode == 29) {
+                    rgb_matrix_mode(31);
                     return false;
                 }
-                record_rgbmatrix_increase(&(confinfo.record_last_mode));
-                eeconfig_confinfo_update(confinfo.raw);
-                start_hsv = rgb_matrix_get_hsv();
             }
-
-            return false;
-        } break;
-        case RGB_HUI: {
-            if (record->event.pressed) {
-                record_color_hsv(true);
-            }
+            return true;
 
             return false;
         } break;
@@ -1118,11 +1173,13 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
 
             return true;
         } break;
+#ifdef WIRELESS_ENABLE
         case HS_BATQ: {
             extern bool rk_bat_req_flag;
             rk_bat_req_flag = (confinfo.devs != DEVS_USB) && record->event.pressed;
             return false;
         } break;
+#endif
 
         default:
             break;
@@ -1131,14 +1188,19 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
     return true;
 }
 
-void housekeeping_task_user(void) { // loop
-    uint8_t hs_now_mode;
+void housekeeping_task_kb(void) { // loop
+
+    // Came from wireless.c
+    if (wireless_get_current_devs() == DEVS_USB && im_test_rate_flag) usb_mode_test_report_task();
+        wireless_task();
+
+#ifdef WIRELESS_ENABLE
+    uint8_t         hs_now_mode;
     static uint32_t hs_current_time;
-    static bool val_value = false;
 
-    charging_state = readPin(HS_BAT_CABLE_PIN);
+    charging_state = gpio_read_pin(HS_BAT_CABLE_PIN);
 
-    bat_full_flag = readPin(BAT_FULL_PIN);
+    bat_full_flag = gpio_read_pin(BAT_FULL_PIN);
 
     if (charging_state && (bat_full_flag)) {
         hs_now_mode = MD_SND_CMD_DEVCTRL_CHARGING_DONE;
@@ -1149,35 +1211,38 @@ void housekeeping_task_user(void) { // loop
     }
 
     if (!hs_current_time || timer_elapsed32(hs_current_time) > 1000) {
-
         hs_current_time = timer_read32();
         md_send_devctrl(hs_now_mode);
         md_send_devctrl(MD_SND_CMD_DEVCTRL_INQVOL);
     }
+#endif
 
-
-    if (timer_elapsed32(hs_ct_time) > 3000 && hs_ct_time) {
-        confinfo.ctrl_app_flag = !confinfo.ctrl_app_flag;
-        rgb_test_open          = hsv_to_rgb((HSV){.h = 0, .s = 0, .v = RGB_MATRIX_VAL_STEP * 5});
-        rgb_matrix_hs_indicator_set(0xFF, (RGB){rgb_test_open.r, rgb_test_open.g, rgb_test_open.b}, 250, 1);
-        eeconfig_confinfo_update(confinfo.raw);
-        hs_ct_time = 0;
+    if (is_keyboard_master()) {
+        static uint32_t last_sync = 0;
+        if (timer_elapsed32(last_sync) > 2000) {
+            last_sync = timer_read32();
+#ifdef WIRELESS_ENABLE
+            pov = *md_getp_bat();
+            master_sync_mms_slave(wireless_get_current_devs(), wireless_get_current_devs(), pov);
+#endif
+        }
     }
 
+    // Call the user-level function at the end
+    housekeeping_task_user();
 }
 
 #ifdef RGB_MATRIX_ENABLE
 
 #    ifdef WIRELESS_ENABLE
-bool wls_rgb_indicator_reset        = false;
+bool     wls_rgb_indicator_reset    = false;
 uint32_t wls_rgb_indicator_timer    = 0x00;
 uint32_t wls_rgb_indicator_interval = 0;
 uint32_t wls_rgb_indicator_times    = 0;
 uint32_t wls_rgb_indicator_index    = 0;
-RGB wls_rgb_indicator_rgb           = {0};
+RGB      wls_rgb_indicator_rgb      = {0};
 
 void rgb_matrix_wls_indicator_set(uint8_t index, RGB rgb, uint32_t interval, uint8_t times) {
-
     wls_rgb_indicator_timer = timer_read32();
 
     wls_rgb_indicator_index    = index;
@@ -1187,7 +1252,6 @@ void rgb_matrix_wls_indicator_set(uint8_t index, RGB rgb, uint32_t interval, uin
 }
 
 void wireless_devs_change_kb(uint8_t old_devs, uint8_t new_devs, bool reset) {
-
     wls_rgb_indicator_reset = reset;
 
     if (confinfo.devs != wireless_get_current_devs()) {
@@ -1197,13 +1261,6 @@ void wireless_devs_change_kb(uint8_t old_devs, uint8_t new_devs, bool reset) {
     }
 
     switch (new_devs) {
-        case DEVS_USB: {
-            if (reset) {
-                rgb_matrix_wls_indicator_set(HS_RGB_BLINK_INDEX_USB, (RGB){HS_LBACK_COLOR_USB}, 200, 1);
-            } else {
-                rgb_matrix_wls_indicator_set(HS_RGB_BLINK_INDEX_USB, (RGB){HS_PAIR_COLOR_USB}, 500, 1);
-            }
-        } break;
         case DEVS_BT1: {
             if (reset) {
                 rgb_matrix_wls_indicator_set(HS_RGB_BLINK_INDEX_BT1, (RGB){HS_LBACK_COLOR_BT1}, 200, 1);
@@ -1252,7 +1309,6 @@ void wireless_devs_change_kb(uint8_t old_devs, uint8_t new_devs, bool reset) {
 }
 
 bool rgb_matrix_wls_indicator_cb(void) {
-
     if (*md_getp_state() != MD_STATE_CONNECTED) {
         wireless_devs_change_kb(wireless_get_current_devs(), wireless_get_current_devs(), wls_rgb_indicator_reset);
         return true;
@@ -1265,9 +1321,7 @@ bool rgb_matrix_wls_indicator_cb(void) {
 }
 
 void rgb_matrix_wls_indicator(void) {
-
     if (wls_rgb_indicator_timer) {
-
         if (timer_elapsed32(wls_rgb_indicator_timer) >= wls_rgb_indicator_interval) {
             wls_rgb_indicator_timer = timer_read32();
 
@@ -1329,20 +1383,23 @@ void rgb_matrix_hs_bat(void) {
         }
     }
 }
-
+bool temp,im_test_rate_flag;
 void bat_indicators(void) {
     static uint32_t battery_process_time = 0;
+
+    if (!is_keyboard_master())  {
+        return;
+    }
 
     if (charging_state && (bat_full_flag)) {
         battery_process_time = 0;
         if (im_bat_req_charging_flag) rgb_matrix_set_color(HS_MATRIX_BLINK_INDEX_BAT, 0xFF, 0x00, 0x00);
     } else if (charging_state) {
-
         battery_process_time = 0;
         if (im_bat_req_charging_flag) rgb_matrix_set_color(HS_MATRIX_BLINK_INDEX_BAT, 0x00, 0xFF, 0x00);
     } else if (*md_getp_bat() <= BATTERY_CAPACITY_LOW) {
-
-        rgb_matrix_hs_bat_set(HS_MATRIX_BLINK_INDEX_BAT, (RGB){0xFF, 0x00, 0x00}, 250, 1);
+        // was 250, changing to 30000 to blink every 30 seconds instead of 4 times a second
+        rgb_matrix_hs_bat_set(HS_MATRIX_BLINK_INDEX_BAT, (RGB){0xFF, 0x00, 0x00}, 30000, 1);
 
         if (*md_getp_bat() <= BATTERY_CAPACITY_STOP) {
             if (!battery_process_time) {
@@ -1365,30 +1422,28 @@ void bat_indicators(void) {
 #endif
 
 void rgb_blink_dir(void) {
-    rgb_matrix_hs_indicator_set(0xFF, (RGB){0, 0, 0}, 250, 1);
+    rgb_matrix_hs_indicator_set(54, (RGB){0, 0, 0}, 250, 1);
+    rgb_matrix_hs_indicator_set(66, (RGB){0, 0, 0}, 250, 1);
+    rgb_matrix_hs_indicator_set(67, (RGB){0, 0, 0}, 250, 1);
+    rgb_matrix_hs_indicator_set(65, (RGB){0, 0, 0}, 250, 1);
 }
 
 bool hs_reset_settings_user(void) {
-
     rgb_matrix_hs_indicator_set(0xFF, (RGB){0x10, 0x10, 0x10}, 250, 3);
 
     return true;
 }
 
 void nkr_indicators_hook(uint8_t index) {
-
     if ((hs_rgb_indicators[index].rgb.r == 0x6E) && (hs_rgb_indicators[index].rgb.g == 0x00) && (hs_rgb_indicators[index].rgb.b == 0x00)) {
-
         rgb_matrix_hs_indicator_set(0xFF, (RGB){0x6E, 0x00, 0x00}, 250, 1);
 
     } else if ((hs_rgb_indicators[index].rgb.r == 0x00) && (hs_rgb_indicators[index].rgb.g == 0x6E) && (hs_rgb_indicators[index].rgb.b == 0x00)) {
-
         rgb_matrix_hs_indicator_set(0xFF, (RGB){0x00, 0x00, 0x6F}, 250, 1);
     }
 }
 
 void rgb_matrix_hs_indicator_set(uint8_t index, RGB rgb, uint32_t interval, uint8_t times) {
-
     for (int i = 0; i < HS_RGB_INDICATOR_COUNT; i++) {
         if (!hs_rgb_indicators[i].active) {
             hs_rgb_indicators[i].active   = true;
@@ -1408,7 +1463,6 @@ void rgb_matrix_hs_indicator_set(uint8_t index, RGB rgb, uint32_t interval, uint
 }
 
 void rgb_matrix_hs_set_remain_time(uint8_t index, uint8_t remain_time) {
-
     for (int i = 0; i < HS_RGB_INDICATOR_COUNT; i++) {
         if (hs_rgb_indicators[i].index == index) {
             hs_rgb_indicators[i].times  = 0;
@@ -1419,7 +1473,6 @@ void rgb_matrix_hs_set_remain_time(uint8_t index, uint8_t remain_time) {
 }
 
 void rgb_matrix_hs_indicator(void) {
-
     for (int i = 0; i < HS_RGB_INDICATOR_COUNT; i++) {
         if (hs_rgb_indicators[i].active) {
             if (timer_elapsed32(hs_rgb_indicators[i].timer) >= hs_rgb_indicators[i].interval) {
@@ -1432,8 +1485,7 @@ void rgb_matrix_hs_indicator(void) {
                 if (hs_rgb_indicators[i].times <= 0) {
                     hs_rgb_indicators[i].active = false;
                     hs_rgb_indicators[i].timer  = 0x00;
-                    if (hs_rgb_indicators[i].blink_cb != NULL)
-                        hs_rgb_indicators[i].blink_cb(i);
+                    if (hs_rgb_indicators[i].blink_cb != NULL) hs_rgb_indicators[i].blink_cb(i);
                     continue;
                 }
             }
@@ -1456,7 +1508,6 @@ void rgb_matrix_hs_indicator(void) {
 }
 
 bool rgb_matrix_indicators_advanced_kb(uint8_t led_min, uint8_t led_max) {
-
     if (test_white_light_flag) {
         RGB rgb_test_open = hsv_to_rgb((HSV){.h = 0, .s = 0, .v = RGB_MATRIX_VAL_STEP * 5});
         rgb_matrix_set_color_all(rgb_test_open.r, rgb_test_open.g, rgb_test_open.b);
@@ -1465,7 +1516,6 @@ bool rgb_matrix_indicators_advanced_kb(uint8_t led_min, uint8_t led_max) {
     }
 #ifdef RGBLIGHT_ENABLE
     if (rgb_matrix_indicators_advanced_user(led_min, led_max) != true) {
-
         return false;
     }
 #endif
@@ -1475,18 +1525,12 @@ bool rgb_matrix_indicators_advanced_kb(uint8_t led_min, uint8_t led_max) {
         ee_clr_timer = 0;
     }
 
-    if (host_keyboard_led_state().caps_lock)
-        rgb_matrix_set_color(HS_RGB_INDEX_CAPS, 0x20, 0x20, 0x20);
-    else
-        rgb_matrix_set_color(HS_RGB_INDEX_CAPS, RGB_BLACK);
-    if (!keymap_is_mac_system() && keymap_config.no_gui)
-        rgb_matrix_set_color(HS_RGB_INDEX_WIN_LOCK, 0x20, 0x20, 0x20);
-    else
-        rgb_matrix_set_color(HS_RGB_INDEX_WIN_LOCK, RGB_BLACK);
+    if (host_keyboard_led_state().caps_lock) rgb_matrix_set_color(HS_RGB_INDEX_CAPS, 0x20, 0x20, 0x20);
+
+    if (!keymap_is_mac_system() && keymap_config.no_gui) rgb_matrix_set_color(HS_RGB_INDEX_WIN_LOCK, 0x20, 0x20, 0x20);
 
 #ifdef RGBLIGHT_ENABLE
     if (rgb_matrix_indicators_advanced_rgblight(led_min, led_max) != true) {
-
         return false;
     }
 #endif
@@ -1510,12 +1554,24 @@ bool rgb_matrix_indicators_advanced_kb(uint8_t led_min, uint8_t led_max) {
 #endif
 
     rgb_matrix_hs_indicator();
-    if (confinfo.filp) rgb_matrix_set_color(32,RGB_MATRIX_MAXIMUM_BRIGHTNESS,RGB_MATRIX_MAXIMUM_BRIGHTNESS,RGB_MATRIX_MAXIMUM_BRIGHTNESS);
+    if (confinfo.filp) rgb_matrix_set_color(32, RGB_MATRIX_MAXIMUM_BRIGHTNESS, RGB_MATRIX_MAXIMUM_BRIGHTNESS, RGB_MATRIX_MAXIMUM_BRIGHTNESS);
     query();
     return true;
 }
 
 void hs_reset_settings(void) {
+    if (is_keyboard_master()) {
+        master_to_slave_t m2s = {0};
+        slave_to_master_t s2m = {0};
+        m2s.cmd               = 0xDD;
+        if (transaction_rpc_exec(USER_SYNC_MMS, sizeof(m2s), &m2s, sizeof(s2m), &s2m)) {
+            if (s2m.resp == 0x00) {
+            }
+            dprintf("Slave Sleep OK\n");
+        } else {
+            dprintf("Slave sync failed!\n");
+        }
+    }
     enable_bat_indicators = false;
     eeconfig_init();
     eeconfig_update_rgb_matrix_default();
@@ -1528,11 +1584,11 @@ void hs_reset_settings(void) {
     rgblight_enable();
 #endif
 
-    keymap_config.raw = eeconfig_read_keymap();
+    eeconfig_read_keymap(&keymap_config);
 
 #if defined(NKRO_ENABLE) && defined(FORCE_NKRO)
     keymap_config.nkro = 0;
-    eeconfig_update_keymap(keymap_config.raw);
+    eeconfig_update_keymap(&keymap_config);
 #endif
 
     // #if defined(WIRELESS_ENABLE)
@@ -1540,22 +1596,78 @@ void hs_reset_settings(void) {
     // #endif
 
     if (hs_reset_settings_user() != true) {
-
         return;
     }
+#ifdef WIRELESS_ENABLE
     hs_rgb_blink_set_timer(timer_read32());
+#endif
     keyboard_post_init_kb();
 }
 
 void lpwr_wakeup_hook(void) {
+#ifdef WIRELESS_ENABLE
     hs_mode_scan(false, confinfo.devs, confinfo.last_btdevs);
+#endif
 
-    if (rgb_matrix_get_val() != 0){
-        gpio_write_pin_high(LED_POWER_EN_PIN);
-        gpio_write_pin_high(LED_POWER_EN2_PIN);
+    // Delay to ensure split communication is ready before LED power changes
+    // Prevents flickering on the slave/right half during wake from deep sleep
+    wait_ms(50);
+
+    if (is_keyboard_master()) {
+        // Master controls its LED pins via LED_POWER_EN defines
+        if (rgb_matrix_get_val() != 0) {
+            gpio_write_pin_high(LED_POWER_EN_PIN);
+            gpio_write_pin_high(LED_POWER_EN2_PIN);
+        } else {
+            gpio_write_pin_low(LED_POWER_EN_PIN);
+            gpio_write_pin_low(LED_POWER_EN2_PIN);
+        }
+    } else {
+        // Slave controls A5/A8 directly (not via LED_POWER_EN defines)
+        if (rgb_matrix_get_val() != 0) {
+            gpio_write_pin_high(A5);
+            gpio_write_pin_high(A8);
+        } else {
+            gpio_write_pin_low(A5);
+            gpio_write_pin_low(A8);
+        }
     }
-    else{
-        gpio_write_pin_low(LED_POWER_EN_PIN);
-        gpio_write_pin_low(LED_POWER_EN2_PIN);
+}
+
+void user_sync_mms_slave_handler(uint8_t in_buflen, const void* in_data, uint8_t out_buflen, void* out_data){
+    const master_to_slave_t *m2s = (const master_to_slave_t*)in_data;
+    slave_to_master_t *s2m = (slave_to_master_t*)out_data;
+
+    switch(m2s->cmd)
+    {
+        case 0x55:  //sync multimode
+            wireless_devs_change(m2s->body[0], m2s->body[1], false);
+            s2m->resp = 0x00;
+        break;
+        case 0xAA:
+            if (confinfo.devs != DEVS_USB) {
+                palSetLineMode(SERIAL_USART_RX_PIN, PAL_OUTPUT_TYPE_OPENDRAIN);
+                palSetLineMode(SERIAL_USART_TX_PIN, PAL_OUTPUT_TYPE_OPENDRAIN);
+            }
+            s2m->resp = 0x00;
+            lower_sleep = m2s->body[0];
+            lpwr_set_timeout_manual(true);
+            break;
+        case 0xBB:
+
+            gpio_write_pin_low(A5);
+            gpio_write_pin_low(A8);
+            s2m->resp = 0x00;
+            break;
+        case 0xCC:
+            gpio_write_pin_high(A5);
+            gpio_write_pin_high(A8);
+            s2m->resp = 0x00;
+            break;
+        case 0xDD:
+            hs_reset_settings();
+            s2m->resp = 0x00;
+            break;
+        default :break;
     }
 }
