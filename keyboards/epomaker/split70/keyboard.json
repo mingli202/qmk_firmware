@@ -1,4 +1,5 @@
 {
+    "$schema": "https://raw.githubusercontent.com/qmk/qmk_firmware/refs/heads/master/data/schemas/keyboard.jsonschema",
     "manufacturer": "Epomaker",
     "keyboard_name": "Epomaker Split70",
     "maintainer": "Epomaker",
@@ -73,7 +74,6 @@
     "processor": "WB32FQ95",
     "rgb_matrix": {
         "animations": {
-            "solid_color": true,
             "alphas_mods": true,
             "gradient_up_down": true,
             "gradient_left_right": true,
