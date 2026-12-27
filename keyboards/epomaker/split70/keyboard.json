@@ -632,7 +632,7 @@
             "driver": "usart"
         },
         "bootmagic": {
-            "matrix": [9, 0]
+            "matrix": [5, 1]
         }
     },
     "tap_keycode_delay": 10,
