@@ -3,7 +3,7 @@
 
 #pragma once
 
-#define PERMISSIVE_HOLD // make my ctrl-a immediate!!
+#define HOLD_ON_OTHER_KEY_PRESS // make my ctrl-a more immediate!
 #define TAPPING_TERM 100
 
 #define USB_POWER_EN_PIN                    B1 // USB ENABLE pin
