@@ -4,7 +4,7 @@
 #pragma once
 
 #define HOLD_ON_OTHER_KEY_PRESS // make my ctrl-a more immediate!
-#define TAPPING_TERM 100
+#define TAPPING_TERM 200
 
 #define USB_POWER_EN_PIN                    B1 // USB ENABLE pin
 #define LED_POWER_EN_PIN                    A5 // LED ENABLE pin
